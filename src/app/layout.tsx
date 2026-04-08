@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import DatabaseMonitor from "@/components/pos/DatabaseMonitor";
 import GlobalErrorNotification from "@/components/pos/GlobalErrorNotification";
+import OfflineOverlay from "@/components/pos/OfflineOverlay";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -51,6 +52,7 @@ export default function RootLayout({
         </footer>
         <DatabaseMonitor />
         <GlobalErrorNotification />
+        <OfflineOverlay />
       </body>
     </html>
   );

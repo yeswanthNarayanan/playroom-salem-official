@@ -38,14 +38,12 @@ export function useRealtimeSync() {
 
         channelRef.current = channel;
 
-        // Polling fallback every 10s — flush queue first, then fetch
+        // Polling fallback every 10s — fetch latest data
         pollingRef.current = setInterval(() => {
             if (navigator.onLine) {
-                usePOSStore.getState().flushOfflineQueue().finally(() => {
-                    usePOSStore.getState().fetchMenuFromSupabase();
-                    usePOSStore.getState().fetchOrdersFromSupabase();
-                    usePOSStore.getState().fetchKitchenTicketsFromSupabase();
-                });
+                usePOSStore.getState().fetchMenuFromSupabase();
+                usePOSStore.getState().fetchOrdersFromSupabase();
+                usePOSStore.getState().fetchKitchenTicketsFromSupabase();
             }
         }, 10_000);
 

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
-import { MenuItem, Order, OrderItem, SyncMutation, KitchenTicket, HeldOrder } from '@/lib/types';
+import { MenuItem, Order, OrderItem, KitchenTicket, HeldOrder } from '@/lib/types';
 import { supabase } from '@/lib/supabase';
 import { isGameCategory } from '@/lib/constants';
 import { v4 as uuidv4 } from 'uuid';
@@ -11,123 +11,6 @@ function isDuplicateKeyError(error: unknown): boolean {
         return (error as { code: string }).code === '23505';
     }
     return false;
-}
-
-// ─── Offline Queue Processor ─────────────────────────────────────────────────
-async function processMutation(mutation: SyncMutation): Promise<boolean> {
-    try {
-        switch (mutation.type) {
-            case 'CREATE_ORDER': {
-                const { order } = mutation.payload;
-                const { error: orderError } = await supabase.from('orders').insert({
-                    id: order.id,
-                    total: order.total,
-                    created_at: order.timestamp,
-                    order_type: order.order_type || 'takeaway',
-                    payment_method: order.payment_method || 'cash',
-                });
-                if (orderError && !isDuplicateKeyError(orderError)) throw orderError;
-                if (!orderError) {
-                    const orderItems = order.items.map((item) => ({
-                        order_id: order.id,
-                        menu_item_name: item.name,
-                        quantity: item.quantity,
-                        price_at_time: item.price,
-                    }));
-                    const { error: itemsError } = await supabase.from('order_items').insert(orderItems);
-                    if (itemsError && !isDuplicateKeyError(itemsError)) throw itemsError;
-                }
-                return true;
-            }
-            case 'ADD_MENU_ITEM': {
-                const { item } = mutation.payload;
-                const { error } = await supabase.from('menu_items').insert({
-                    id: item.id, name: item.name, category: item.category,
-                    price: item.price, is_available: item.is_available,
-                });
-                if (error && !isDuplicateKeyError(error)) throw error;
-                return true;
-            }
-            case 'UPDATE_MENU_ITEM': {
-                const { id, updates } = mutation.payload;
-                const { error } = await supabase.from('menu_items').update(updates).eq('id', id);
-                if (error) throw error;
-                return true;
-            }
-            case 'TOGGLE_AVAILABILITY': {
-                const { id, is_available } = mutation.payload;
-                const { error } = await supabase
-                    .from('menu_items')
-                    .update({ is_available, updated_at: new Date().toISOString() })
-                    .eq('id', id);
-                if (error) throw error;
-                return true;
-            }
-            // ── Kitchen ticket mutations (atomic RPCs) ───────────────────────
-            case 'ADD_TICKET_ITEM': {
-                const { ticketId, item } = mutation.payload;
-                const { error } = await supabase.rpc('add_ticket_item', {
-                    p_ticket_id: ticketId,
-                    p_item_id: item.id,
-                    p_item_name: item.name,
-                    p_item_price: item.price,
-                    p_quantity: item.quantity,
-                });
-                if (error) throw error;
-                return true;
-            }
-            case 'REMOVE_TICKET_ITEM': {
-                const { ticketId, itemId } = mutation.payload;
-                const { error } = await supabase.rpc('remove_ticket_item', {
-                    p_ticket_id: ticketId,
-                    p_item_id: itemId,
-                });
-                if (error) throw error;
-                return true;
-            }
-            case 'UPDATE_TICKET_ITEM_QTY': {
-                const { ticketId, itemId, quantity } = mutation.payload;
-                const { error } = await supabase.rpc('update_ticket_item_qty', {
-                    p_ticket_id: ticketId,
-                    p_item_id: itemId,
-                    p_quantity: quantity,
-                });
-                if (error) throw error;
-                return true;
-            }
-            case 'UPDATE_TICKET_STATUS': {
-                const { ticketId, status, prepared_items } = mutation.payload;
-                const { error } = await supabase.from('kitchen_tickets')
-                    .update({ status, prepared_items, updated_at: new Date().toISOString() })
-                    .eq('id', ticketId);
-                if (error) throw error;
-                return true;
-            }
-            case 'UPSERT_KITCHEN_TICKET': {
-                const { ticket } = mutation.payload;
-                const { error } = await supabase.from('kitchen_tickets').upsert({
-                    id: ticket.id,
-                    items: ticket.items,
-                    status: ticket.status,
-                    prepared_items: ticket.prepared_items,
-                    updated_at: ticket.updated_at,
-                }, { onConflict: 'id' });
-                if (error) throw error;
-                return true;
-            }
-            case 'DELETE_KITCHEN_TICKET': {
-                const { id } = mutation.payload;
-                const { error } = await supabase.from('kitchen_tickets').delete().eq('id', id);
-                if (error && !isDuplicateKeyError(error)) throw error;
-                return true;
-            }
-            default:
-                return true;
-        }
-    } catch (err) {
-        console.warn('[Sync] Failed to process mutation:', err);
-        return false;
-    }
 }
 
 // ─── Store Types ─────────────────────────────────────────────────────────────
@@ -142,7 +25,6 @@ interface POSState {
     menuItems: MenuItem[];
     activeBill: OrderItem[];
     completedOrders: Order[];
-    offlineQueue: SyncMutation[];
     isOnline: boolean;
     isSyncing: boolean;
     lastSyncedAt: string | null;
@@ -189,11 +71,20 @@ interface POSState {
     fetchMenuFromSupabase: () => Promise<void>;
     fetchOrdersFromSupabase: () => Promise<void>;
     fetchKitchenTicketsFromSupabase: () => Promise<void>;
-    flushOfflineQueue: () => Promise<void>;
     clearCompletedOrders: () => void;
     globalError: string | null;
     setGlobalError: (error: string | null) => void;
 }
+
+// ─── Offline guard — returns true if online, false if offline (and shows error) ───
+function requireOnline(get: () => POSState): boolean {
+    if (!get().isOnline) {
+        get().setGlobalError('Connect to internet to perform activities');
+        return false;
+    }
+    return true;
+}
+
 
 // ─── Store ───────────────────────────────────────────────────────────────────
 export const usePOSStore = create<POSState>()(
@@ -202,8 +93,7 @@ export const usePOSStore = create<POSState>()(
             menuItems: [],
             activeBill: [],
             completedOrders: [],
-            offlineQueue: [],
-            isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+            isOnline: false, // Start as offline — real connectivity check in SyncStatus will set to true
             isSyncing: false,
             lastSyncedAt: null,
             menuLoaded: false,
@@ -224,31 +114,40 @@ export const usePOSStore = create<POSState>()(
 
             // ── Menu Item Management ─────────────────────────────────────────
             addMenuItem: (item) => {
+                if (!requireOnline(get)) return;
                 const newItem: MenuItem = { ...item, id: uuidv4() };
                 set((state) => ({
                     menuItems: [...state.menuItems, newItem],
-                    offlineQueue: [
-                        ...state.offlineQueue,
-                        { type: 'ADD_MENU_ITEM', payload: { item: newItem } },
-                    ],
                 }));
-                get().flushOfflineQueue();
+                // Fire-and-forget sync to Supabase
+                supabase.from('menu_items').insert({
+                    id: newItem.id, name: newItem.name, category: newItem.category,
+                    price: newItem.price, is_available: newItem.is_available,
+                }).then(({ error }) => {
+                    if (error && !isDuplicateKeyError(error)) {
+                        console.warn('[Sync] Failed to add menu item:', error);
+                        get().setGlobalError('Failed to sync menu item. Please try again.');
+                    }
+                });
             },
 
             updateMenuItem: (id, updates) => {
+                if (!requireOnline(get)) return;
                 set((state) => ({
                     menuItems: state.menuItems.map((item) =>
                         item.id === id ? { ...item, ...updates } : item
                     ),
-                    offlineQueue: [
-                        ...state.offlineQueue,
-                        { type: 'UPDATE_MENU_ITEM', payload: { id, updates } },
-                    ],
                 }));
-                get().flushOfflineQueue();
+                supabase.from('menu_items').update(updates).eq('id', id).then(({ error }) => {
+                    if (error) {
+                        console.warn('[Sync] Failed to update menu item:', error);
+                        get().setGlobalError('Failed to sync menu update. Please try again.');
+                    }
+                });
             },
 
             toggleMenuItemAvailability: (id) => {
+                if (!requireOnline(get)) return;
                 const currentItem = get().menuItems.find((item) => item.id === id);
                 if (!currentItem) return;
                 const newVal = !currentItem.is_available;
@@ -256,16 +155,21 @@ export const usePOSStore = create<POSState>()(
                     menuItems: state.menuItems.map((item) =>
                         item.id === id ? { ...item, is_available: newVal } : item
                     ),
-                    offlineQueue: [
-                        ...state.offlineQueue,
-                        { type: 'TOGGLE_AVAILABILITY', payload: { id, is_available: newVal } },
-                    ],
                 }));
-                get().flushOfflineQueue();
+                supabase.from('menu_items')
+                    .update({ is_available: newVal, updated_at: new Date().toISOString() })
+                    .eq('id', id)
+                    .then(({ error }) => {
+                        if (error) {
+                            console.warn('[Sync] Failed to toggle availability:', error);
+                            get().setGlobalError('Failed to sync availability. Please try again.');
+                        }
+                    });
             },
 
             // ── Billing (each action syncs to Supabase via atomic RPCs) ──────
             addToBill: (menuItem) => {
+                if (!requireOnline(get)) return;
                 set((state) => {
                     const existingItem = state.activeBill.find((item) => item.id === menuItem.id);
                     const newBill = existingItem
@@ -292,24 +196,26 @@ export const usePOSStore = create<POSState>()(
                                 updatedAt: Date.now()
                             }
                         },
-                        offlineQueue: [
-                            ...state.offlineQueue,
-                            {
-                                type: 'ADD_TICKET_ITEM' as const, payload: {
-                                    ticketId: tableKey,
-                                    item: { id: menuItem.id, name: menuItem.name, price: menuItem.price, quantity: 1 },
-                                }
-                            },
-                        ],
                     };
                 });
-                get().flushOfflineQueue();
+                const state = get();
+                const tableKey = state.activeOrderType === 'dine_in' ? (state.activeTable || 'dine_in_unselected') : state.activeOrderType;
+                supabase.rpc('add_ticket_item', {
+                    p_ticket_id: tableKey,
+                    p_item_id: menuItem.id,
+                    p_item_name: menuItem.name,
+                    p_item_price: menuItem.price,
+                    p_quantity: 1,
+                }).then(({ error }) => {
+                    if (error) console.warn('[Sync] Failed to add ticket item:', error);
+                });
             },
 
             removeFromBill: (id) => {
+                if (!requireOnline(get)) return;
+                const tableKey = get().activeOrderType === 'dine_in' ? (get().activeTable || 'dine_in_unselected') : get().activeOrderType;
                 set((state) => {
                     const newBill = state.activeBill.filter((item) => item.id !== id);
-                    const tableKey = state.activeOrderType === 'dine_in' ? (state.activeTable || 'dine_in_unselected') : state.activeOrderType;
                     const newKitchenStatuses = { ...state.kitchenStatuses };
                     if (newBill.length === 0) {
                         delete newKitchenStatuses[tableKey];
@@ -320,23 +226,25 @@ export const usePOSStore = create<POSState>()(
                         activeBill: newBill,
                         tableBills: { ...state.tableBills, [tableKey]: newBill },
                         kitchenStatuses: newKitchenStatuses,
-                        offlineQueue: [
-                            ...state.offlineQueue,
-                            { type: 'REMOVE_TICKET_ITEM' as const, payload: { ticketId: tableKey, itemId: id } },
-                        ],
                     };
                 });
-                get().flushOfflineQueue();
+                supabase.rpc('remove_ticket_item', {
+                    p_ticket_id: tableKey,
+                    p_item_id: id,
+                }).then(({ error }) => {
+                    if (error) console.warn('[Sync] Failed to remove ticket item:', error);
+                });
             },
 
             updateBillQuantity: (id, quantity) => {
+                if (!requireOnline(get)) return;
+                const tableKey = get().activeOrderType === 'dine_in' ? (get().activeTable || 'dine_in_unselected') : get().activeOrderType;
                 set((state) => {
                     const newBill = quantity <= 0
                         ? state.activeBill.filter((item) => item.id !== id)
                         : state.activeBill.map((item) =>
                             item.id === id ? { ...item, quantity } : item
                         );
-                    const tableKey = state.activeOrderType === 'dine_in' ? (state.activeTable || 'dine_in_unselected') : state.activeOrderType;
                     const newKitchenStatuses = { ...state.kitchenStatuses };
                     if (newBill.length === 0) {
                         delete newKitchenStatuses[tableKey];
@@ -348,36 +256,45 @@ export const usePOSStore = create<POSState>()(
                         };
                     }
 
-                    const mutation: SyncMutation = quantity <= 0
-                        ? { type: 'REMOVE_TICKET_ITEM', payload: { ticketId: tableKey, itemId: id } }
-                        : { type: 'UPDATE_TICKET_ITEM_QTY', payload: { ticketId: tableKey, itemId: id, quantity } };
-
                     return {
                         activeBill: newBill,
                         tableBills: { ...state.tableBills, [tableKey]: newBill },
                         kitchenStatuses: newKitchenStatuses,
-                        offlineQueue: [...state.offlineQueue, mutation],
                     };
                 });
-                get().flushOfflineQueue();
+                if (quantity <= 0) {
+                    supabase.rpc('remove_ticket_item', {
+                        p_ticket_id: tableKey,
+                        p_item_id: id,
+                    }).then(({ error }) => {
+                        if (error) console.warn('[Sync] Failed to remove ticket item:', error);
+                    });
+                } else {
+                    supabase.rpc('update_ticket_item_qty', {
+                        p_ticket_id: tableKey,
+                        p_item_id: id,
+                        p_quantity: quantity,
+                    }).then(({ error }) => {
+                        if (error) console.warn('[Sync] Failed to update ticket item qty:', error);
+                    });
+                }
             },
 
             clearBill: () => {
+                if (!requireOnline(get)) return;
+                const tableKey = get().activeOrderType === 'dine_in' ? (get().activeTable || 'dine_in_unselected') : get().activeOrderType;
                 set((state) => {
-                    const tableKey = state.activeOrderType === 'dine_in' ? (state.activeTable || 'dine_in_unselected') : state.activeOrderType;
                     const newKitchenStatuses = { ...state.kitchenStatuses };
                     delete newKitchenStatuses[tableKey];
                     return {
                         activeBill: [],
                         tableBills: { ...state.tableBills, [tableKey]: [] },
                         kitchenStatuses: newKitchenStatuses,
-                        offlineQueue: [
-                            ...state.offlineQueue,
-                            { type: 'DELETE_KITCHEN_TICKET' as const, payload: { id: tableKey } },
-                        ],
                     };
                 });
-                get().flushOfflineQueue();
+                supabase.from('kitchen_tickets').delete().eq('id', tableKey).then(({ error }) => {
+                    if (error) console.warn('[Sync] Failed to delete kitchen ticket:', error);
+                });
             },
 
             setOrderType: (type) => set((state) => {
@@ -397,6 +314,7 @@ export const usePOSStore = create<POSState>()(
             }),
 
             setKitchenStatus: (tableId, status) => {
+                if (!requireOnline(get)) return;
                 set((state) => {
                     const currentBill = state.tableBills[tableId] || [];
                     const currentStatus = state.kitchenStatuses[tableId] || { status: 'pending', updatedAt: Date.now() };
@@ -424,22 +342,19 @@ export const usePOSStore = create<POSState>()(
                                 previousPreparedItems: newPrevPrepared
                             }
                         },
-                        offlineQueue: [
-                            ...state.offlineQueue,
-                            {
-                                type: 'UPDATE_TICKET_STATUS' as const, payload: {
-                                    ticketId: tableId,
-                                    status,
-                                    prepared_items: newPreparedItems,
-                                }
-                            },
-                        ],
                     };
                 });
-                get().flushOfflineQueue();
+                const finalPreparedItems = get().kitchenStatuses[tableId]?.preparedItems || {};
+                supabase.from('kitchen_tickets')
+                    .update({ status, prepared_items: finalPreparedItems, updated_at: new Date().toISOString() })
+                    .eq('id', tableId)
+                    .then(({ error }) => {
+                        if (error) console.warn('[Sync] Failed to update ticket status:', error);
+                    });
             },
 
             clearKitchenStatus: (id) => {
+                if (!requireOnline(get)) return;
                 set((state) => {
                     const newStatuses = { ...state.kitchenStatuses };
                     delete newStatuses[id];
@@ -448,13 +363,11 @@ export const usePOSStore = create<POSState>()(
                     return {
                         kitchenStatuses: newStatuses,
                         tableBills: newTableBills,
-                        offlineQueue: [
-                            ...state.offlineQueue,
-                            { type: 'DELETE_KITCHEN_TICKET' as const, payload: { id } },
-                        ],
                     };
                 });
-                get().flushOfflineQueue();
+                supabase.from('kitchen_tickets').delete().eq('id', id).then(({ error }) => {
+                    if (error) console.warn('[Sync] Failed to delete kitchen ticket:', error);
+                });
             },
 
             setPaymentMethod: (method) => set({ activePaymentMethod: method }),
@@ -501,6 +414,7 @@ export const usePOSStore = create<POSState>()(
             },
 
             markBillAsSentToKitchen: () => {
+                if (!requireOnline(get)) return;
                 const state = get();
                 const newBill = state.activeBill.map(item => ({ ...item, sentQuantity: item.quantity }));
                 const tableKey = state.activeOrderType === 'dine_in' ? (state.activeTable || 'dine_in_unselected') : state.activeOrderType;
@@ -510,26 +424,20 @@ export const usePOSStore = create<POSState>()(
                 set((s) => ({
                     activeBill: newBill,
                     tableBills: { ...s.tableBills, [tableKey]: newBill },
-                    offlineQueue: [
-                        ...s.offlineQueue,
-                        {
-                            type: 'UPSERT_KITCHEN_TICKET' as const,
-                            payload: {
-                                ticket: {
-                                    id: tableKey,
-                                    items: newBill,
-                                    status: currentStatus.status as 'pending' | 'prepared',
-                                    prepared_items: (currentStatus as any).preparedItems || {},
-                                    updated_at: new Date().toISOString()
-                                }
-                            }
-                        }
-                    ]
                 }));
-                get().flushOfflineQueue();
+                supabase.from('kitchen_tickets').upsert({
+                    id: tableKey,
+                    items: newBill,
+                    status: currentStatus.status as 'pending' | 'prepared',
+                    prepared_items: (currentStatus as any).preparedItems || {},
+                    updated_at: new Date().toISOString()
+                }, { onConflict: 'id' }).then(({ error }) => {
+                    if (error) console.warn('[Sync] Failed to upsert kitchen ticket:', error);
+                });
             },
 
             completeOrder: (generatedOrderId?: string) => {
+                if (!requireOnline(get)) return;
                 const state = get();
                 if (state.activeBill.length === 0) return;
 
@@ -557,14 +465,10 @@ export const usePOSStore = create<POSState>()(
                 const newKitchenStatuses = { ...state.kitchenStatuses };
                 delete newKitchenStatuses[tableKey];
 
-                // Build offline queue entries
-                const queueEntries: SyncMutation[] = [
-                    { type: 'CREATE_ORDER', payload: { order: newOrder } },
-                    { type: 'DELETE_KITCHEN_TICKET', payload: { id: tableKey } },
-                ];
-
                 // For takeaway/delivery: push paid order into kitchen for cooking
                 // BUT filter out game items — they don't need cooking
+                let kitchenTicketData: { id: string; items: OrderItem[]; status: string; prepared_items: Record<string, number>; updated_at: string } | null = null;
+
                 if (state.activeOrderType === 'takeaway' || state.activeOrderType === 'delivery') {
                     // Build a category lookup from menu items
                     const catLookup: Record<string, string> = {};
@@ -582,17 +486,13 @@ export const usePOSStore = create<POSState>()(
                     if (kitchenItems.length > 0) {
                         newKitchenStatuses[newOrder.id] = { status: 'pending', updatedAt: Date.now() };
                         newTableBills[newOrder.id] = kitchenItems;
-                        queueEntries.push({
-                            type: 'UPSERT_KITCHEN_TICKET', payload: {
-                                ticket: {
-                                    id: newOrder.id,
-                                    items: kitchenItems,
-                                    status: 'pending',
-                                    prepared_items: {},
-                                    updated_at: new Date().toISOString(),
-                                }
-                            }
-                        });
+                        kitchenTicketData = {
+                            id: newOrder.id,
+                            items: kitchenItems,
+                            status: 'pending',
+                            prepared_items: {},
+                            updated_at: new Date().toISOString(),
+                        };
                     }
                 }
 
@@ -604,24 +504,63 @@ export const usePOSStore = create<POSState>()(
                     activeOrderType: 'takeaway',
                     activePaymentMethod: 'cash',
                     activeTable: null,
-                    offlineQueue: [
-                        ...s.offlineQueue,
-                        ...queueEntries,
-                    ],
                 }));
 
-                get().flushOfflineQueue();
+                // Sync to Supabase: create order + delete old kitchen ticket + optional new kitchen ticket
+                const syncOrder = async () => {
+                    try {
+                        const { error: orderError } = await supabase.from('orders').insert({
+                            id: newOrder.id,
+                            total: newOrder.total,
+                            created_at: newOrder.timestamp,
+                            order_type: newOrder.order_type || 'takeaway',
+                            payment_method: newOrder.payment_method || 'cash',
+                        });
+                        if (orderError && !isDuplicateKeyError(orderError)) {
+                            console.warn('[Sync] Failed to create order:', orderError);
+                            get().setGlobalError('Failed to sync order. Please try again.');
+                            return;
+                        }
+                        if (!orderError) {
+                            const orderItems = newOrder.items.map((item) => ({
+                                order_id: newOrder.id,
+                                menu_item_name: item.name,
+                                quantity: item.quantity,
+                                price_at_time: item.price,
+                            }));
+                            const { error: itemsError } = await supabase.from('order_items').insert(orderItems);
+                            if (itemsError && !isDuplicateKeyError(itemsError)) {
+                                console.warn('[Sync] Failed to create order items:', itemsError);
+                            }
+                        }
+
+                        // Delete old kitchen ticket for the table
+                        await supabase.from('kitchen_tickets').delete().eq('id', tableKey);
+
+                        // Create new kitchen ticket for takeaway/delivery if needed
+                        if (kitchenTicketData) {
+                            const { error: ktError } = await supabase.from('kitchen_tickets').upsert(
+                                kitchenTicketData, { onConflict: 'id' }
+                            );
+                            if (ktError) console.warn('[Sync] Failed to create kitchen ticket:', ktError);
+                        }
+
+                        set({ lastSyncedAt: new Date().toISOString() });
+                    } catch (err) {
+                        console.warn('[Sync] Order sync failed:', err);
+                        get().setGlobalError('Failed to sync order. Please try again.');
+                    }
+                };
+                syncOrder();
             },
 
             // ── Sync ─────────────────────────────────────────────────────────
             setOnline: (online) => {
                 set({ isOnline: online });
                 if (online) {
-                    get().flushOfflineQueue().finally(() => {
-                        get().fetchMenuFromSupabase();
-                        get().fetchOrdersFromSupabase();
-                        get().fetchKitchenTicketsFromSupabase();
-                    });
+                    get().fetchMenuFromSupabase();
+                    get().fetchOrdersFromSupabase();
+                    get().fetchKitchenTicketsFromSupabase();
                 }
             },
 
@@ -725,28 +664,6 @@ export const usePOSStore = create<POSState>()(
 
             clearCompletedOrders: () => {
                 set({ completedOrders: [] });
-            },
-
-            flushOfflineQueue: async () => {
-                const state = get();
-                if (state.isSyncing || state.offlineQueue.length === 0) return;
-                if (!navigator.onLine) return;
-
-                set({ isSyncing: true });
-
-                const remaining: SyncMutation[] = [];
-                for (const mutation of state.offlineQueue) {
-                    const success = await processMutation(mutation);
-                    if (!success) {
-                        remaining.push(mutation);
-                    }
-                }
-
-                set({
-                    offlineQueue: remaining,
-                    isSyncing: false,
-                    lastSyncedAt: remaining.length === 0 ? new Date().toISOString() : state.lastSyncedAt,
-                });
             },
         }),
         {

@@ -40,15 +40,4 @@ export interface KitchenTicket {
   updated_at: string;    // ISO timestamp
 }
 
-// Offline sync queue mutation types
-export type SyncMutation =
-  | { type: 'CREATE_ORDER'; payload: { order: Order } }
-  | { type: 'ADD_MENU_ITEM'; payload: { item: Omit<MenuItem, 'id'> & { id: string } } }
-  | { type: 'UPDATE_MENU_ITEM'; payload: { id: string; updates: Partial<MenuItem> } }
-  | { type: 'TOGGLE_AVAILABILITY'; payload: { id: string; is_available: boolean } }
-  | { type: 'ADD_TICKET_ITEM'; payload: { ticketId: string; item: OrderItem } }
-  | { type: 'REMOVE_TICKET_ITEM'; payload: { ticketId: string; itemId: string } }
-  | { type: 'UPDATE_TICKET_ITEM_QTY'; payload: { ticketId: string; itemId: string; quantity: number } }
-  | { type: 'UPDATE_TICKET_STATUS'; payload: { ticketId: string; status: string; prepared_items: Record<string, number> } }
-  | { type: 'UPSERT_KITCHEN_TICKET'; payload: { ticket: KitchenTicket } }
-  | { type: 'DELETE_KITCHEN_TICKET'; payload: { id: string } };
+
